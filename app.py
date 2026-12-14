@@ -359,7 +359,7 @@ with st.sidebar:
     st.header("⚙️ Settings")
     model_name = st.text_input(
         "Groq model",
-        value="llama-3.3-70b-versatile",
+        value="openai/gpt-oss-20b",
         help="Enter a Groq model ID available to your API account.",
     )
     top_k = st.slider("Retrieved chunks", min_value=1, max_value=10, value=5)
