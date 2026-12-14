@@ -2,12 +2,12 @@ import hashlib
 import io
 import os
 import re
-import tempfile
+import zipfile
 from pathlib import Path
 
 import faiss
-import gdown
 import numpy as np
+import requests
 import streamlit as st
 from docx import Document
 from groq import Groq
@@ -195,49 +195,69 @@ def hybrid_search(question, chunks, vectors, index, top_k=5):
 
 
 # -------------------- Google Drive source --------------------
+def _extract_drive_id(link):
+    patterns = [
+        r"/file/d/([a-zA-Z0-9_-]+)",
+        r"/folders/([a-zA-Z0-9_-]+)",
+        r"[?&]id=([a-zA-Z0-9_-]+)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, link)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _extract_filename_from_headers(headers, fallback_id):
+    cd = headers.get("Content-Disposition", "")
+    match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\n]+)"?', cd, flags=re.IGNORECASE)
+    if match:
+        return Path(match.group(1).strip()).name
+    return f"drive_{fallback_id}.pdf"
+
+
 def download_drive_source(link):
     """
-    Download a publicly accessible Drive file or folder.
+    Download a publicly accessible Drive file or folder without gdown's fuzzy argument.
     The owner must allow access to anyone with the link.
     """
     downloaded_files = []
+    item_id = _extract_drive_id(link.strip())
+    if not item_id:
+        raise ValueError("Could not extract a valid Google Drive file or folder ID from the link.")
+
+    is_folder = "/folders/" in link
+    session = requests.Session()
+    download_url = f"https://drive.google.com/uc?export=download&id={item_id}"
+    resp = session.get(download_url, allow_redirects=True, timeout=60)
+    resp.raise_for_status()
+
+    confirm_match = re.search(r"confirm=([0-9A-Za-z_]+)", resp.text)
+    if confirm_match and "text/html" in resp.headers.get("Content-Type", ""):
+        resp = session.get(
+            f"{download_url}&confirm={confirm_match.group(1)}",
+            allow_redirects=True,
+            timeout=60,
+        )
+        resp.raise_for_status()
 
     with tempfile.TemporaryDirectory() as temp_dir:
-        folder_id_match = re.search(r"/folders/([a-zA-Z0-9_-]+)", link)
-
-        if folder_id_match:
-            folder_id = folder_id_match.group(1)
-            result = gdown.download_folder(
-                id=folder_id,
-                output=temp_dir,
-                quiet=True,
-                use_cookies=False,
-                remaining_ok=True,
-            )
-            if not result:
+        temp_path = Path(temp_dir)
+        if is_folder:
+            try:
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    zf.extractall(temp_path)
+            except zipfile.BadZipFile:
                 raise ValueError(
-                    "Could not download the Drive folder. Check its sharing permissions."
+                    "Could not download the Drive folder as an archive. Check its sharing permissions."
                 )
         else:
-            # Let gdown keep the original filename and extension from Drive.
-            old_directory = os.getcwd()
-            try:
-                os.chdir(temp_dir)
-                result = gdown.download(
-                    url=link,
-                    output=None,
-                    quiet=True,
-                    fuzzy=True,
-                )
-            finally:
-                os.chdir(old_directory)
+            filename = _extract_filename_from_headers(resp.headers, item_id)
+            if Path(filename).suffix.lower() not in SUPPORTED_EXTENSIONS:
+                filename = f"{Path(filename).stem}.pdf"
+            (temp_path / filename).write_bytes(resp.content)
 
-            if not result:
-                raise ValueError(
-                    "Could not download the Drive file. Check the link and sharing permissions."
-                )
-
-        for path in Path(temp_dir).rglob("*"):
+        for path in temp_path.rglob("*"):
             if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
                 downloaded_files.append((path.name, path.read_bytes()))
 
