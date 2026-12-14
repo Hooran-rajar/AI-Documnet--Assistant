@@ -3,6 +3,7 @@ import io
 import os
 import re
 import zipfile
+import tempfile
 from pathlib import Path
 
 import faiss
